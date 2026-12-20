@@ -69,7 +69,10 @@ jobs:
               host=${url#https://}
               host=${host%%/*}
               # The host names the account's workers.dev subdomain; keep it out of the log.
+              # Mask the account's part on its own too (the host minus its first label),
+              # so no other host under it, such as a redirect's target, shows either.
               echo "::add-mask::$host"
+              echo "::add-mask::${host#*.}"
               echo "url=https://$host/" >> "$GITHUB_OUTPUT"
               exit 0
             fi
