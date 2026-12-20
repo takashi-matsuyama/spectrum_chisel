@@ -10,10 +10,11 @@
 // `vite preview`, or a Workers preview URL (a production build, where the
 // dev-only window.__sc seam does not exist).
 //
-// Each export must start exactly one download, and the file must decode as
-// what it claims to be: the SVGs parse as XML and hold drawn marks, the PNG
-// and the video decode in the browser, the preset carries every band, and the
-// recipe validates, holds real spectrum frames and matches its contentHash.
+// Each export must start exactly one download, named the way the app names
+// that export, and the file must decode as what it claims to be: the SVGs parse
+// as XML and hold drawn marks, the PNG and the video decode in the browser, the
+// preset carries every setting of every band, and the recipe validates, holds
+// real spectrum frames and matches its contentHash.
 //
 // Run:
 //   pnpm dev                                         # in another terminal
@@ -89,8 +90,10 @@ async function waitFor(predicate, timeoutMs, what) {
 let page;
 
 /**
- * Parse an SVG in the browser and count what it draws. Marks are drawn shapes
- * other than a rectangle covering the whole canvas (the background).
+ * Parse an SVG in the browser and count what it draws. Marks are shapes with
+ * geometry to draw — not an empty <path/>, a zero-sized rect or a NaN
+ * coordinate — other than a rectangle covering the whole canvas (the
+ * background).
  */
 function inspectSvg(text) {
   return page.evaluate((source) => {
@@ -101,7 +104,37 @@ function inspectSvg(text) {
     const width = parseFloat(root.getAttribute('width'));
     const height = parseFloat(root.getAttribute('height'));
     const shapeSelector = 'path, rect, circle, ellipse, line, polyline, polygon';
+    const num = (el, name) => parseFloat(el.getAttribute(name) ?? '0');
+    const hasGeometry = (el) => {
+      switch (el.localName) {
+        case 'path': {
+          // A path draws only with a command after its moveto; checked after
+          // NaN/Infinity, whose letters would pass for commands.
+          const d = el.getAttribute('d') || '';
+          return !/NaN|Infinity/.test(d) && /[LHVCSQTAlhvcsqta]/.test(d);
+        }
+        case 'rect':
+          return num(el, 'width') > 0 && num(el, 'height') > 0;
+        case 'circle':
+          return num(el, 'r') > 0;
+        case 'ellipse':
+          return num(el, 'rx') > 0 && num(el, 'ry') > 0;
+        case 'line': {
+          const [x1, y1, x2, y2] = ['x1', 'y1', 'x2', 'y2'].map((name) => num(el, name));
+          return [x1, y1, x2, y2].every(Number.isFinite) && (x1 !== x2 || y1 !== y2);
+        }
+        default: {
+          // polyline, polygon: at least two points, every coordinate a number.
+          const coords = (el.getAttribute('points') || '')
+            .trim()
+            .split(/[\s,]+/)
+            .filter(Boolean);
+          return coords.length >= 4 && coords.map(Number).every(Number.isFinite);
+        }
+      }
+    };
     const isMark = (el) =>
+      hasGeometry(el) &&
       !(
         el.localName === 'rect' &&
         parseFloat(el.getAttribute('width')) >= width &&
@@ -159,14 +192,47 @@ async function checkPng(buf) {
   return `${image.width}x${image.height}, ${image.lit} lit pixels`;
 }
 
-/** The preset must validate and carry the settings of every band. */
+// Every setting a preset saves (collectRenderParams in src/params.js) and
+// loading it restores (applyPresetToUi in src/export.js), with its type.
+const RING_SETTINGS = { enabled: 'boolean', gain: 'number', threshold: 'number' };
+const DIFF_SETTINGS = { ...RING_SETTINGS, color: 'string' };
+const BAND_SETTINGS = {
+  enabled: 'boolean',
+  color: 'string',
+  drawFunc: 'string',
+  stroke: 'number',
+  alpha: 'number',
+  gain: 'number',
+  threshold: 'number',
+  intensityGain: 'number',
+  angleSpeed: 'number',
+};
+
+/** The keys of `settings` that `obj` lacks or holds with the wrong type. */
+function lacking(obj, settings, prefix) {
+  return Object.entries(settings)
+    .filter(([key, type]) => {
+      const value = obj[key];
+      return typeof value !== type || (type === 'number' && !Number.isFinite(value));
+    })
+    .map(([key]) => `${prefix}.${key}`);
+}
+
+/** The preset must validate and carry every setting, of every band too. */
 function checkPresetBody(preset, what) {
   if (!isValidPreset(preset)) throw new Error(`isValidPreset rejects the ${what}`);
-  const missing = bandNames().filter((name) => {
-    const band = preset.bands[name];
-    return !band || typeof band.enabled !== 'boolean' || typeof band.drawFunc !== 'string';
-  });
-  if (missing.length > 0) throw new Error(`the ${what} lacks bands: ${missing.join(', ')}`);
+  const gaps = [
+    ...(typeof preset.sculptureMode === 'boolean' ? [] : ['sculptureMode']),
+    ...lacking(preset.spectrumRing, RING_SETTINGS, 'spectrumRing'),
+    ...lacking(preset.spectrumDiff, DIFF_SETTINGS, 'spectrumDiff'),
+    ...bandNames().flatMap((name) => {
+      const band = preset.bands[name];
+      return band && typeof band === 'object'
+        ? lacking(band, BAND_SETTINGS, `bands.${name}`)
+        : [`bands.${name}`];
+    }),
+  ];
+  if (gaps.length > 0) throw new Error(`the ${what} lacks ${gaps.join(', ')}`);
 }
 
 function checkPreset(buf) {
@@ -274,12 +340,25 @@ const dialogs = [];
 const pageErrors = [];
 const blockedOrigins = new Set();
 
+// The names the app gives each export (src/core/filename.js and src/export.js).
+// Matching the whole name, not only the extension, keeps a stray download that
+// another export started late from passing as this export's file.
+const DRAWING_NAME = String.raw`^sc-(?:mic|file)-.*-f\d+`;
+const EXPORT_NAMES = {
+  video: new RegExp(`${DRAWING_NAME}\\.(?:webm|mp4)$`),
+  svg: new RegExp(`${DRAWING_NAME}\\.svg$`),
+  plates: new RegExp(`${DRAWING_NAME}-plate\\[plates\\]\\.svg$`),
+  png: new RegExp(`${DRAWING_NAME}\\.png$`),
+  preset: /^sc-preset-\d+\.json$/,
+  recipe: /^sc-recipe-\d+\.json(?:\.gz)?$/,
+};
+
 /**
- * Run one export: trigger() must start exactly one download, with one of the
- * expected extensions, whose file passes check(). A failure is recorded, not
- * thrown, so every export is tried.
+ * Run one export: trigger() must start exactly one download, whose name
+ * matches expectedName and whose file passes check(). A failure is recorded,
+ * not thrown, so every export is tried.
  */
-async function expectExport(label, trigger, extensions, check) {
+async function expectExport(label, trigger, expectedName, check) {
   try {
     const mark = started.length;
     await trigger();
@@ -294,8 +373,8 @@ async function expectExport(label, trigger, extensions, check) {
     const { guid, name } = mine[0];
     await waitFor(() => ended.has(guid), DOWNLOAD_TIMEOUT_MS, `${name} did not finish`);
     if (ended.get(guid) !== 'completed') throw new Error(`${name} was ${ended.get(guid)}`);
-    if (!extensions.some((ext) => name.endsWith(ext))) {
-      throw new Error(`unexpected file ${name} (wanted ${extensions.join(' or ')})`);
+    if (!expectedName.test(name)) {
+      throw new Error(`unexpected file ${name} (wanted a name matching ${expectedName})`);
     }
     const buf = await readFile(join(downloadDir, guid));
     const detail = await check(buf, name);
@@ -348,7 +427,7 @@ try {
   await sleep(RECORD_MS / 2);
   await page.click('#video-record-btn');
   await sleep(RECORD_MS / 2);
-  await expectExport('video', click('#video-record-btn'), ['.webm', '.mp4'], checkVideo);
+  await expectExport('video', click('#video-record-btn'), EXPORT_NAMES.video, checkVideo);
   await page.click('#mic-record-btn');
 
   const elapsed = await page.$eval('#time-display', (el) => el.textContent.trim());
@@ -357,14 +436,14 @@ try {
   }
 
   const exports = [
-    ['SVG', 'saveSvg', ['.svg'], checkSvg],
-    ['plates', 'savePlates', ['.svg'], checkPlates],
-    ['PNG', 'savePng', ['.png'], checkPng],
-    ['preset', 'savePreset', ['.json'], checkPreset],
-    ['recipe', 'saveRecipe', ['.json.gz', '.json'], checkRecipe],
+    ['SVG', 'saveSvg', EXPORT_NAMES.svg, checkSvg],
+    ['plates', 'savePlates', EXPORT_NAMES.plates, checkPlates],
+    ['PNG', 'savePng', EXPORT_NAMES.png, checkPng],
+    ['preset', 'savePreset', EXPORT_NAMES.preset, checkPreset],
+    ['recipe', 'saveRecipe', EXPORT_NAMES.recipe, checkRecipe],
   ];
-  for (const [label, key, extensions, check] of exports) {
-    await expectExport(label, click(`button[data-i18n="${key}"]`), extensions, check);
+  for (const [label, key, expectedName, check] of exports) {
+    await expectExport(label, click(`button[data-i18n="${key}"]`), expectedName, check);
   }
   console.log(`  drew for ${elapsed}`);
 } catch (err) {
