@@ -6,9 +6,10 @@
 // p5 / DOM / download paths, so a broken export can pass all of them. This
 // script is the check that does execute those paths. It is black-box: it
 // clicks the same buttons a person would and draws from Chrome's fake
-// microphone, so it runs unchanged against the dev server, a local
-// `vite preview`, or a Workers preview URL (a production build, where the
-// dev-only window.__sc seam does not exist).
+// microphone (fed a sound file the script writes; see fakeMicWav), so it runs
+// unchanged against the dev server, a local `vite preview`, or a Workers
+// preview URL (a production build, where the dev-only window.__sc seam does
+// not exist).
 //
 // Each export must start exactly one download, named the way the app names
 // that export, and the file must decode as what it claims to be: the SVGs parse
@@ -36,11 +37,11 @@
 //
 // Requires puppeteer-core (devDependency). Exits 1 when an export is missing
 // or malformed, 2 on a usage error.
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import puppeteer from 'puppeteer-core';
-import { bandNames } from '../src/core/bands.js';
+import { BAND_CONFIG, bandNames } from '../src/core/bands.js';
 import { isValidPreset } from '../src/core/preset.js';
 import { computeContentHash, deserializeRecipe, isValidRecipe } from '../src/core/recipe.js';
 
@@ -81,6 +82,58 @@ async function waitFor(predicate, timeoutMs, what) {
     if (Date.now() > deadline) throw new Error(`${what} within ${timeoutMs} ms`);
     await sleep(100);
   }
+}
+
+// --- Fake microphone --------------------------------------------------------
+// On its own, Chrome's fake microphone beeps for 20 ms every 500 ms and is
+// silent in between. The default afterimage ("moment") mode saves only the
+// latest frame as SVG and the fading canvas as PNG, so whether they held any
+// marks was left to when the drawing stopped against the beeps; one run saved
+// them empty. The script instead writes a WAV for Chrome to loop as the
+// microphone: one tone in each band, all sounding at once, so the microphone
+// is never silent. Each tone glides up and down across the middle of its
+// band, on its own period, so the sound keeps changing rather than holding
+// still like the steady noise Chrome's noise suppression removes.
+
+const FAKE_MIC_RATE = 48000;
+const FAKE_MIC_SECONDS = 4;
+
+/** A 16-bit mono PCM WAV of one gliding tone per band. */
+function fakeMicWav() {
+  const samples = FAKE_MIC_RATE * FAKE_MIC_SECONDS;
+  const tones = BAND_CONFIG.map(({ freq: [low, high] }, i) => ({
+    // The middle half of the band on a log scale, clear of its edges.
+    low: low * Math.pow(high / low, 0.25),
+    high: low * Math.pow(high / low, 0.75),
+    period: 1 + i * 0.37, // seconds per glide up and back
+    phase: 0,
+  }));
+  const wav = Buffer.alloc(44 + samples * 2);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + samples * 2, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16); // fmt chunk size
+  wav.writeUInt16LE(1, 20); // PCM
+  wav.writeUInt16LE(1, 22); // mono
+  wav.writeUInt32LE(FAKE_MIC_RATE, 24);
+  wav.writeUInt32LE(FAKE_MIC_RATE * 2, 28); // bytes per second
+  wav.writeUInt16LE(2, 32); // bytes per frame
+  wav.writeUInt16LE(16, 34); // bits per sample
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(samples * 2, 40);
+  for (let n = 0; n < samples; n++) {
+    const t = n / FAKE_MIC_RATE;
+    let sum = 0;
+    for (const tone of tones) {
+      const glide = 1 - Math.abs(((t / tone.period) % 1) * 2 - 1); // 0 → 1 → 0
+      const freq = tone.low * Math.pow(tone.high / tone.low, glide);
+      tone.phase += (2 * Math.PI * freq) / FAKE_MIC_RATE;
+      sum += Math.sin(tone.phase);
+    }
+    wav.writeInt16LE(Math.round((sum / tones.length) * 0.9 * 32767), 44 + n * 2);
+  }
+  return wav;
 }
 
 // --- What each export must look like ----------------------------------------
@@ -304,6 +357,10 @@ async function checkVideo(buf, name) {
 // --- Browser ----------------------------------------------------------------
 
 const downloadDir = await mkdtemp(join(tmpdir(), 'sc-export-'));
+// Downloads are saved under their GUIDs, so the WAV cannot collide with one,
+// and it is removed with the directory.
+const fakeMicPath = join(downloadDir, 'fake-mic.wav');
+await writeFile(fakeMicPath, fakeMicWav());
 const browser = await puppeteer.launch({
   executablePath: CHROME,
   headless: true,
@@ -313,6 +370,7 @@ const browser = await puppeteer.launch({
     '--disable-gpu',
     '--use-fake-ui-for-media-stream',
     '--use-fake-device-for-media-stream',
+    `--use-file-for-fake-audio-capture=${fakeMicPath}`,
     '--autoplay-policy=no-user-gesture-required',
   ],
 });
