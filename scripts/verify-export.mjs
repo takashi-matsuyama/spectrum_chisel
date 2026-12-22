@@ -27,7 +27,10 @@
 //   CHROME_PATH              Chrome binary (default: macOS Google Chrome).
 //   CF_ACCESS_CLIENT_ID      Cloudflare Access service token, for a preview
 //   CF_ACCESS_CLIENT_SECRET  URL behind Access. Set both or neither.
-//   RECORD_MS                How long to draw from the fake mic (default 3000).
+//   RECORD_MS                How long to draw before stopping the video, in ms:
+//                            a whole number, 1 to 999999 (default 3000). The
+//                            drawing goes on while the video is saved and
+//                            checked, so it lasts at least 1.5 s longer.
 //   KEEP_DOWNLOADS=1         Keep the saved files and print where they are.
 //
 // Every request to an origin other than BASE_URL's is aborted, so the Access
@@ -48,12 +51,14 @@ import { computeContentHash, deserializeRecipe, isValidRecipe } from '../src/cor
 const BASE_URL = process.env.BASE_URL || 'http://localhost:5173/';
 const CHROME =
   process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const RECORD_MS = parseInt(process.env.RECORD_MS || '3000', 10);
+const RECORD_MS = Number(process.env.RECORD_MS || '3000');
 const CLIENT_ID = process.env.CF_ACCESS_CLIENT_ID || '';
 const CLIENT_SECRET = process.env.CF_ACCESS_CLIENT_SECRET || '';
 const KEEP_DOWNLOADS = process.env.KEEP_DOWNLOADS === '1';
 const DOWNLOAD_TIMEOUT_MS = 30000;
-// After an export's download starts, how long to watch for a second, stray one.
+// After an export's download starts, how long to watch for a second, stray one
+// before going on. One that starts after that, while the run is still going,
+// is reported at the end.
 const SETTLE_MS = 1500;
 // Bins per recorded spectrum frame (p5.FFT(0.9, 512) in src/main.js).
 const SPECTRUM_BINS = 512;
@@ -67,6 +72,12 @@ try {
 }
 if (Boolean(CLIENT_ID) !== Boolean(CLIENT_SECRET)) {
   console.error('Set both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, or neither.');
+  process.exit(2);
+}
+if (!/^[1-9]\d{0,5}$/.test(process.env.RECORD_MS || '3000')) {
+  console.error(
+    `RECORD_MS is not a whole number of milliseconds from 1 to 999999: ${process.env.RECORD_MS}`
+  );
   process.exit(2);
 }
 const accessHeaders = CLIENT_ID
@@ -93,7 +104,9 @@ async function waitFor(predicate, timeoutMs, what) {
 // microphone: one tone in each band, all sounding at once, so the microphone
 // is never silent. Each tone glides up and down across the middle of its
 // band, on its own period, so the sound keeps changing rather than holding
-// still like the steady noise Chrome's noise suppression removes.
+// still like the steady noise Chrome's noise suppression removes. Most of the
+// periods do not divide the length of the file, so where it loops, those tones
+// jump back to the start of their glide; they do not fall silent there.
 
 const FAKE_MIC_RATE = 48000;
 const FAKE_MIC_SECONDS = 4;
@@ -357,41 +370,14 @@ async function checkVideo(buf, name) {
 // --- Browser ----------------------------------------------------------------
 
 const downloadDir = await mkdtemp(join(tmpdir(), 'sc-export-'));
-// Downloads are saved under their GUIDs, so the WAV cannot collide with one,
-// and it is removed with the directory.
-const fakeMicPath = join(downloadDir, 'fake-mic.wav');
-await writeFile(fakeMicPath, fakeMicWav());
-const browser = await puppeteer.launch({
-  executablePath: CHROME,
-  headless: true,
-  protocolTimeout: 120000,
-  args: [
-    '--no-sandbox',
-    '--disable-gpu',
-    '--use-fake-ui-for-media-stream',
-    '--use-fake-device-for-media-stream',
-    `--use-file-for-fake-audio-capture=${fakeMicPath}`,
-    '--autoplay-policy=no-user-gesture-required',
-  ],
-});
+let browser;
 
 // Downloads are saved under their GUID; downloadWillBegin carries the name the
 // app gave the file. Every download is tracked from its start, so each one is
 // attributed to the export whose click started it.
-const cdp = await browser.target().createCDPSession();
-await cdp.send('Browser.setDownloadBehavior', {
-  behavior: 'allowAndName',
-  downloadPath: downloadDir,
-  eventsEnabled: true,
-});
 const started = []; // { guid, name } in the order downloads began
 const ended = new Map(); // guid -> 'completed' | 'canceled'
-cdp.on('Browser.downloadWillBegin', (e) =>
-  started.push({ guid: e.guid, name: e.suggestedFilename })
-);
-cdp.on('Browser.downloadProgress', (e) => {
-  if (e.state === 'completed' || e.state === 'canceled') ended.set(e.guid, e.state);
-});
+const attributed = new Set(); // guids counted against an export
 
 const failures = [];
 const dialogs = [];
@@ -423,6 +409,7 @@ async function expectExport(label, trigger, expectedName, check) {
     await waitFor(() => started.length > mark, DOWNLOAD_TIMEOUT_MS, 'no download started');
     await sleep(SETTLE_MS);
     const mine = started.slice(mark);
+    for (const { guid } of mine) attributed.add(guid);
     if (mine.length !== 1) {
       throw new Error(
         `${mine.length} downloads started, expected 1: ${mine.map((d) => d.name).join(', ')}`
@@ -446,6 +433,36 @@ async function expectExport(label, trigger, expectedName, check) {
 const click = (selector) => () => page.click(selector);
 
 try {
+  // Downloads are saved under their GUIDs, so the WAV cannot collide with one,
+  // and it is removed with the directory.
+  const fakeMicPath = join(downloadDir, 'fake-mic.wav');
+  await writeFile(fakeMicPath, fakeMicWav());
+  browser = await puppeteer.launch({
+    executablePath: CHROME,
+    headless: true,
+    protocolTimeout: 120000,
+    args: [
+      '--no-sandbox',
+      '--disable-gpu',
+      '--use-fake-ui-for-media-stream',
+      '--use-fake-device-for-media-stream',
+      `--use-file-for-fake-audio-capture=${fakeMicPath}`,
+      '--autoplay-policy=no-user-gesture-required',
+    ],
+  });
+  const cdp = await browser.target().createCDPSession();
+  cdp.on('Browser.downloadWillBegin', (e) =>
+    started.push({ guid: e.guid, name: e.suggestedFilename })
+  );
+  cdp.on('Browser.downloadProgress', (e) => {
+    if (e.state === 'completed' || e.state === 'canceled') ended.set(e.guid, e.state);
+  });
+  await cdp.send('Browser.setDownloadBehavior', {
+    behavior: 'allowAndName',
+    downloadPath: downloadDir,
+    eventsEnabled: true,
+  });
+
   page = await browser.newPage();
   await page.setBypassServiceWorker(true);
   await page.setViewport({ width: 1280, height: 800 });
@@ -507,11 +524,19 @@ try {
 } catch (err) {
   failures.push(err.message);
 } finally {
-  await browser.close();
+  try {
+    await browser?.close();
+  } catch (err) {
+    failures.push(`Chrome did not close: ${err.message}`);
+  }
   if (KEEP_DOWNLOADS) console.log(`Downloads kept in ${downloadDir}`);
   else await rm(downloadDir, { recursive: true, force: true });
 }
 
+// A download that started too late to be counted against any export.
+for (const { guid, name } of started) {
+  if (!attributed.has(guid)) failures.push(`stray download: ${name} started late`);
+}
 for (const message of dialogs) failures.push(`unexpected dialog: ${message}`);
 for (const message of pageErrors) failures.push(`uncaught page error: ${message}`);
 
