@@ -378,6 +378,7 @@ let browser;
 const started = []; // { guid, name } in the order downloads began
 const ended = new Map(); // guid -> 'completed' | 'canceled'
 const attributed = new Set(); // guids counted against an export
+const attribute = (downloads) => downloads.forEach(({ guid }) => attributed.add(guid));
 
 const failures = [];
 const dialogs = [];
@@ -405,11 +406,17 @@ const EXPORT_NAMES = {
 async function expectExport(label, trigger, expectedName, check) {
   try {
     const mark = started.length;
-    await trigger();
+    try {
+      await trigger();
+    } finally {
+      // If the click itself failed, what it had already started is still this
+      // export's, not a stray.
+      attribute(started.slice(mark));
+    }
     await waitFor(() => started.length > mark, DOWNLOAD_TIMEOUT_MS, 'no download started');
     await sleep(SETTLE_MS);
     const mine = started.slice(mark);
-    for (const { guid } of mine) attributed.add(guid);
+    attribute(mine);
     if (mine.length !== 1) {
       throw new Error(
         `${mine.length} downloads started, expected 1: ${mine.map((d) => d.name).join(', ')}`
@@ -497,7 +504,8 @@ try {
   }
   console.log(`Driving ${appOrigin}${accessHeaders ? ' with an Access service token' : ''}`);
 
-  // Draw from the fake microphone, recording video over the second half.
+  // Draw from the fake microphone, recording video over the second half of
+  // RECORD_MS; the drawing goes on until the video has been checked.
   await page.click('#mic-record-btn');
   await sleep(RECORD_MS / 2);
   await page.click('#video-record-btn');
@@ -529,8 +537,15 @@ try {
   } catch (err) {
     failures.push(`Chrome did not close: ${err.message}`);
   }
-  if (KEEP_DOWNLOADS) console.log(`Downloads kept in ${downloadDir}`);
-  else await rm(downloadDir, { recursive: true, force: true });
+  if (KEEP_DOWNLOADS) {
+    console.log(`Downloads kept in ${downloadDir}`);
+  } else {
+    try {
+      await rm(downloadDir, { recursive: true, force: true });
+    } catch (err) {
+      failures.push(`${downloadDir} was not removed: ${err.message}`);
+    }
+  }
 }
 
 // A download that started too late to be counted against any export.
