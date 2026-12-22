@@ -1,0 +1,18 @@
+# The workflows pin every action to a commit, so nothing moves them forward by
+# itself. Dependabot proposes the updates here, once a month in one pull
+# request, and rewrites both the SHA and the version comment beside it.
+#
+# npm packages are not listed: they get security updates only, which are turned
+# on in the repository settings and do not need this file.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # Leave a new release a week to be found faulty or malicious.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
